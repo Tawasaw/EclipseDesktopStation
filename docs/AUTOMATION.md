@@ -50,7 +50,8 @@ Errors have `ok: false` and an `error` string. For example:
 
 The snapshot is the same structure used by the GUI. Useful fields include
 `connected`, `peer`, `peer_conflict`, `op_modes`, `active_op_mode`,
-`op_mode_running`, `robot_error`, `robot_state`, and `robot_battery`.
+`op_mode_running`, `robot_error`, `system_status` (the RC's warning/error as
+`{level, message}`, or null), `robot_state`, and `robot_battery`.
 
 ## Lifecycle acknowledgments
 

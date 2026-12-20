@@ -17,6 +17,13 @@ const SDK_BUILD_YEAR: u16 = 2026;
 const SDK_BUILD_MONTH: u8 = 9;
 pub const DEFAULT_OP_MODE_NAME: &str = "$Stop$Robot$";
 const ROBOT_BATTERY_KEY: &str = "$Robot$Battery$Level$";
+// System status keys from RobotCore's EventLoopManager. refreshSystemTelemetry
+// sends one of these in its own telemetry packet (tag == key, a single entry
+// with the same key) whenever the global error/warning changes, and every 5 s
+// otherwise. `$System$None$` with an empty value means "nothing to report".
+const SYSTEM_NONE_KEY: &str = "$System$None$";
+const SYSTEM_ERROR_KEY: &str = "$System$Error$";
+const SYSTEM_WARNING_KEY: &str = "$System$Warning$";
 
 const CMD_REQUEST_OP_MODE_LIST: &str = "CMD_REQUEST_OP_MODE_LIST";
 const CMD_NOTIFY_OP_MODE_LIST: &str = "CMD_NOTIFY_OP_MODE_LIST";
@@ -77,10 +84,21 @@ pub struct RobotSnapshot {
     pub active_op_mode: Option<String>,
     pub op_mode_running: bool,
     pub telemetry: Vec<TelemetryLine>,
+    /// Robot Controller system warning/error (e.g. low battery, hardware
+    /// faults). Kept apart from the OpMode telemetry and held until the RC
+    /// sends `$System$None$`, like the official Driver Station's status area.
+    pub system_status: Option<SystemStatus>,
     pub robot_battery: Option<String>,
     pub robot_error: Option<String>,
     pub robot_notice: Option<String>,
     pub log_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SystemStatus {
+    /// "warning" or "error".
+    pub level: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +245,7 @@ impl RobocolClient {
         self.socket.lock().expect("socket lock").take();
         if let Ok(mut snapshot) = self.snapshot.write() {
             snapshot.connected = false;
+            snapshot.system_status = None;
         }
     }
 
@@ -748,7 +767,7 @@ impl RobocolClient {
     }
 
     fn handle_telemetry(&self, data: &[u8]) {
-        let Ok(telemetry) = decode_telemetry(data) else {
+        let Ok(packet) = decode_telemetry(data) else {
             self.log
                 .record("decode_telemetry_error", json!({ "bytes": data.len() }));
             return;
@@ -756,7 +775,8 @@ impl RobocolClient {
         self.log.record(
             "rx_telemetry",
             json!({
-                "entries": telemetry.iter().map(|(key, value)| {
+                "tag": &packet.tag,
+                "entries": packet.entries.iter().map(|(key, value)| {
                     json!({
                         "key": key,
                         "value": value.chars().take(160).collect::<String>(),
@@ -764,39 +784,8 @@ impl RobocolClient {
                 }).collect::<Vec<_>>(),
             }),
         );
-        let mut robot_battery = None;
-        let lines = telemetry
-            .into_iter()
-            .filter_map(|(key, value)| {
-                if key == ROBOT_BATTERY_KEY {
-                    robot_battery = Some(value);
-                    None
-                } else if key == "$System$None$" && value.trim().is_empty() {
-                    None
-                } else if key.starts_with('\0') {
-                    if value.trim().is_empty() {
-                        None
-                    } else {
-                        Some(TelemetryLine {
-                            key: String::new(),
-                            value,
-                        })
-                    }
-                } else if key.trim().is_empty() && value.trim().is_empty() {
-                    None
-                } else {
-                    Some(TelemetryLine { key, value })
-                }
-            })
-            .collect::<Vec<_>>();
-
         if let Ok(mut snapshot) = self.snapshot.write() {
-            if let Some(value) = robot_battery {
-                snapshot.robot_battery = Some(value);
-            }
-            if !lines.is_empty() {
-                snapshot.telemetry = lines;
-            }
+            apply_telemetry(&mut snapshot, packet);
         }
     }
 
@@ -962,13 +951,68 @@ fn decode_command(data: &[u8]) -> Result<CommandPacket, RobocolError> {
     })
 }
 
-fn decode_telemetry(data: &[u8]) -> Result<Vec<(String, String)>, RobocolError> {
+struct TelemetryPacket {
+    tag: String,
+    entries: Vec<(String, String)>,
+}
+
+fn is_system_key(key: &str) -> bool {
+    matches!(key, SYSTEM_NONE_KEY | SYSTEM_ERROR_KEY | SYSTEM_WARNING_KEY)
+}
+
+/// Merge one telemetry packet into the snapshot. The RC interleaves three
+/// kinds of packet: OpMode telemetry (empty tag), battery level, and system
+/// status. Only OpMode packets replace the telemetry list; system status is
+/// tracked separately so neither kind wipes out the other.
+fn apply_telemetry(snapshot: &mut RobotSnapshot, packet: TelemetryPacket) {
+    let system_packet = is_system_key(&packet.tag);
+    let mut saw_system_key = false;
+    let mut lines = Vec::new();
+    for (key, value) in packet.entries {
+        if key == ROBOT_BATTERY_KEY {
+            snapshot.robot_battery = Some(value);
+        } else if is_system_key(&key) {
+            saw_system_key = true;
+            let message = value.trim();
+            snapshot.system_status = match key.as_str() {
+                SYSTEM_ERROR_KEY if !message.is_empty() => Some(SystemStatus {
+                    level: "error".to_string(),
+                    message: message.to_string(),
+                }),
+                SYSTEM_WARNING_KEY if !message.is_empty() => Some(SystemStatus {
+                    level: "warning".to_string(),
+                    message: message.to_string(),
+                }),
+                _ => None,
+            };
+        } else if system_packet {
+            // Not expected from the SDK; never show it as OpMode telemetry.
+        } else if key.starts_with('\0') {
+            if !value.trim().is_empty() {
+                lines.push(TelemetryLine {
+                    key: String::new(),
+                    value,
+                });
+            }
+        } else if !(key.trim().is_empty() && value.trim().is_empty()) {
+            lines.push(TelemetryLine { key, value });
+        }
+    }
+    if packet.tag == SYSTEM_NONE_KEY && !saw_system_key {
+        snapshot.system_status = None;
+    }
+    if !lines.is_empty() {
+        snapshot.telemetry = lines;
+    }
+}
+
+fn decode_telemetry(data: &[u8]) -> Result<TelemetryPacket, RobocolError> {
     let mut offset = 5;
     let _timestamp = read_i64(data, &mut offset)?;
     let _sorted = read_u8(data, &mut offset)?;
     let _robot_state = read_u8(data, &mut offset)?;
     let tag_len = read_u8(data, &mut offset)? as usize;
-    let _tag = read_string(data, &mut offset, tag_len)?;
+    let tag = read_string(data, &mut offset, tag_len)?;
 
     let mut result = Vec::new();
     let string_count = read_u8(data, &mut offset)? as usize;
@@ -987,7 +1031,10 @@ fn decode_telemetry(data: &[u8]) -> Result<Vec<(String, String)>, RobocolError> 
         let value = read_f32(data, &mut offset)?;
         result.push((key, format!("{value:.3}")));
     }
-    Ok(result)
+    Ok(TelemetryPacket {
+        tag,
+        entries: result,
+    })
 }
 
 fn read_u8(data: &[u8], offset: &mut usize) -> Result<u8, RobocolError> {
@@ -1357,5 +1404,153 @@ mod configuration_tests {
     #[test]
     fn upload_restarts_even_when_overwriting_active_config() {
         config_flow(true);
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    const LOW_BATTERY: &str =
+        "Control Hub temporarily reported that the battery was too low to run motors and servos";
+
+    /// Encode a TelemetryMessage the way RobotCore does (type 5).
+    fn encode_telemetry(tag: &str, strings: &[(&str, &str)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0i64.to_be_bytes());
+        payload.push(0); // sorted
+        payload.push(2); // robot state
+        payload.push(tag.len() as u8);
+        payload.extend_from_slice(tag.as_bytes());
+        payload.push(strings.len() as u8);
+        for (key, value) in strings {
+            payload.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            payload.extend_from_slice(key.as_bytes());
+            payload.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            payload.extend_from_slice(value.as_bytes());
+        }
+        payload.push(0); // numeric entries
+        let mut packet = vec![5];
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&payload);
+        packet
+    }
+
+    fn apply(snapshot: &mut RobotSnapshot, tag: &str, strings: &[(&str, &str)]) {
+        apply_telemetry(
+            snapshot,
+            decode_telemetry(&encode_telemetry(tag, strings)).unwrap(),
+        );
+    }
+
+    fn system(snapshot: &mut RobotSnapshot, key: &str, message: &str) {
+        apply(snapshot, key, &[(key, message)]);
+    }
+
+    fn keys(snapshot: &RobotSnapshot) -> Vec<&str> {
+        snapshot
+            .telemetry
+            .iter()
+            .map(|line| line.key.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn decode_exposes_tag() {
+        let packet =
+            decode_telemetry(&encode_telemetry(SYSTEM_WARNING_KEY, &[("a", "b")])).unwrap();
+        assert_eq!(packet.tag, SYSTEM_WARNING_KEY);
+        assert_eq!(packet.entries, vec![("a".to_string(), "b".to_string())]);
+    }
+
+    #[test]
+    fn warning_persists_across_opmode_packets_and_stays_out_of_telemetry() {
+        let mut snapshot = RobotSnapshot::default();
+        system(&mut snapshot, SYSTEM_WARNING_KEY, LOW_BATTERY);
+        assert!(snapshot.telemetry.is_empty());
+        apply(&mut snapshot, "", &[("Status", "Running")]);
+        apply(&mut snapshot, "", &[("Status", "Still running")]);
+        assert_eq!(
+            snapshot.system_status,
+            Some(SystemStatus {
+                level: "warning".into(),
+                message: LOW_BATTERY.into(),
+            })
+        );
+        assert_eq!(keys(&snapshot), vec!["Status"]);
+        assert_eq!(snapshot.telemetry[0].value, "Still running");
+    }
+
+    #[test]
+    fn system_none_clears_status() {
+        let mut snapshot = RobotSnapshot::default();
+        system(&mut snapshot, SYSTEM_ERROR_KEY, "Hardware fault");
+        assert_eq!(snapshot.system_status.as_ref().unwrap().level, "error");
+        system(&mut snapshot, SYSTEM_WARNING_KEY, LOW_BATTERY);
+        assert_eq!(snapshot.system_status.as_ref().unwrap().level, "warning");
+        system(&mut snapshot, SYSTEM_NONE_KEY, "");
+        assert_eq!(snapshot.system_status, None);
+        assert!(snapshot.telemetry.is_empty());
+    }
+
+    #[test]
+    fn opmode_lines_persist_across_status_and_battery_packets() {
+        let mut snapshot = RobotSnapshot::default();
+        apply(
+            &mut snapshot,
+            "",
+            &[("Status", "Running"), ("Heading", "90")],
+        );
+        system(&mut snapshot, SYSTEM_WARNING_KEY, LOW_BATTERY);
+        system(&mut snapshot, SYSTEM_NONE_KEY, "");
+        apply(
+            &mut snapshot,
+            ROBOT_BATTERY_KEY,
+            &[(ROBOT_BATTERY_KEY, "12.81")],
+        );
+        assert_eq!(keys(&snapshot), vec!["Status", "Heading"]);
+        assert_eq!(snapshot.robot_battery.as_deref(), Some("12.81"));
+    }
+
+    #[test]
+    fn system_key_without_system_tag_is_still_routed_to_status() {
+        let mut snapshot = RobotSnapshot::default();
+        apply(
+            &mut snapshot,
+            "",
+            &[("Status", "Running"), (SYSTEM_WARNING_KEY, LOW_BATTERY)],
+        );
+        assert_eq!(keys(&snapshot), vec!["Status"]);
+        assert_eq!(
+            snapshot.system_status.as_ref().unwrap().message,
+            LOW_BATTERY
+        );
+    }
+
+    #[test]
+    fn handle_telemetry_updates_client_and_disconnect_clears_status() {
+        let robot = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = RobocolClient {
+            socket: Mutex::new(Some(UdpSocket::bind("127.0.0.1:0").unwrap())),
+            peer: robot.local_addr().unwrap(),
+            sequence: AtomicU16::new(1),
+            running: AtomicBool::new(true),
+            snapshot: Arc::new(RwLock::new(RobotSnapshot::default())),
+            last_config_xml: Mutex::new(None),
+            observations: Mutex::new(RuntimeObservations::default()),
+            operation: Mutex::new(()),
+            log: Arc::new(SessionLog::new()),
+        };
+        client.handle_telemetry(&encode_telemetry(
+            SYSTEM_WARNING_KEY,
+            &[(SYSTEM_WARNING_KEY, LOW_BATTERY)],
+        ));
+        client.handle_telemetry(&encode_telemetry("", &[("Status", "Running")]));
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.system_status.unwrap().message, LOW_BATTERY);
+        assert_eq!(snapshot.telemetry.len(), 1);
+        client.disconnect();
+        assert_eq!(client.snapshot().system_status, None);
     }
 }

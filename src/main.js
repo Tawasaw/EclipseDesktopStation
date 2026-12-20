@@ -120,6 +120,10 @@ app.innerHTML = `
           <h2>Telemetry</h2>
           <span id="peerInfo">No peer</span>
         </div>
+        <div id="systemStatus" class="system-status hidden" role="status" aria-live="polite">
+          <strong id="systemStatusTitle"></strong>
+          <span id="systemStatusMessage"></span>
+        </div>
         <div id="telemetryList" class="telemetry-list"></div>
       </section>
     </section>
@@ -149,6 +153,9 @@ const elements = {
   uploadConfigBtn: document.querySelector("#uploadConfigBtn"),
   configMessage: document.querySelector("#configMessage"),
   telemetryList: document.querySelector("#telemetryList"),
+  systemStatus: document.querySelector("#systemStatus"),
+  systemStatusTitle: document.querySelector("#systemStatusTitle"),
+  systemStatusMessage: document.querySelector("#systemStatusMessage"),
   peerInfo: document.querySelector("#peerInfo"),
   shell: document.querySelector(".shell"),
   robotBanner: document.querySelector("#robotBanner"),
@@ -505,6 +512,7 @@ function renderSnapshot(snapshot) {
   renderRobotMessage(snapshot, blocked);
   renderOpModes(snapshot.op_modes ?? []);
   renderConfigs(snapshot.configs ?? [], snapshot.active_config?.name);
+  renderSystemStatus(snapshot.system_status);
   renderTelemetry(snapshot.telemetry ?? []);
 }
 
@@ -616,6 +624,21 @@ function updateConfigButtons() {
   }
 }
 
+// The RC's global warning/error (e.g. low battery), shown above the telemetry
+// until the RC reports "$System$None$" — like the official Driver Station.
+function renderSystemStatus(status) {
+  const visible = Boolean(status?.message);
+  elements.systemStatus.classList.toggle("hidden", !visible);
+  if (!visible) {
+    elements.systemStatusMessage.textContent = "";
+    return;
+  }
+  const error = status.level === "error";
+  elements.systemStatus.classList.toggle("error", error);
+  elements.systemStatusTitle.textContent = error ? "Robot error" : "Robot warning";
+  elements.systemStatusMessage.textContent = status.message;
+}
+
 function renderTelemetry(lines) {
   if (!lines.length) {
     elements.telemetryList.innerHTML = `<div class="empty">No telemetry</div>`;
@@ -661,6 +684,7 @@ function renderDisconnected() {
   state.selectedConfig = "";
   state.opModeSignature = "";
   state.configSignature = "";
+  renderSystemStatus(null);
   renderTelemetry([]);
 }
 

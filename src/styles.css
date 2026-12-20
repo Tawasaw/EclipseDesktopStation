@@ -272,9 +272,18 @@ h2 {
 
 .telemetry-panel {
   padding: 10px;
-  display: grid;
-  grid-template-rows: auto 1fr;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
+}
+
+.telemetry-panel > .section-head,
+.system-status {
+  flex: 0 0 auto;
+}
+
+.telemetry-panel > .telemetry-list {
+  flex: 1 1 auto;
 }
 
 .panel-section {
@@ -461,6 +470,43 @@ button:disabled {
 .telemetry-row strong {
   font-weight: 700;
   overflow-wrap: anywhere;
+}
+
+/* System warning (amber) / error (red) from the Robot Controller. */
+.system-status {
+  display: grid;
+  gap: 4px;
+  padding: 9px 12px;
+  border: 2px solid #ffd35c;
+  border-radius: 6px;
+  background: #3a2c05;
+  overflow-wrap: anywhere;
+}
+
+.system-status.hidden {
+  display: none;
+}
+
+.system-status strong {
+  font-size: 14px;
+  color: #ffe9a8;
+}
+
+.system-status span {
+  color: #fff4d6;
+}
+
+.system-status.error {
+  border-color: #ff5c62;
+  background: #4b0008;
+}
+
+.system-status.error strong {
+  color: #ffd0d2;
+}
+
+.system-status.error span {
+  color: #f6e7e3;
 }
 
 .empty {

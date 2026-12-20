@@ -198,6 +198,13 @@ fn run_checks(report: &mut Report, options: &Options, log: &Arc<SessionLog>) {
     }
 
     let snapshot = client.snapshot();
+    if let Some(status) = &snapshot.system_status {
+        report.line(
+            Status::Info,
+            &format!("system {}", status.level),
+            one_line(&status.message),
+        );
+    }
     if let Some(error) = &snapshot.robot_error {
         report.line(Status::Info, "robot error banner", one_line(error));
     }

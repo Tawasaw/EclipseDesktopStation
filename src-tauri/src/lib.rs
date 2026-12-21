@@ -37,7 +37,11 @@ impl AppState {
         };
         state.spawn_gamepad_sender();
         #[cfg(unix)]
-        if let Err(error) = automation::start(Arc::clone(&state.client), Arc::clone(&state.log)) {
+        if let Err(error) = automation::start(
+            Arc::clone(&state.client),
+            Arc::clone(&state.gamepads),
+            Arc::clone(&state.log),
+        ) {
             state
                 .log
                 .record("automation_error", serde_json::json!({"error": error}));

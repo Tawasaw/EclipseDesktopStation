@@ -30,6 +30,7 @@ connection. Protocol version is 1. No additional dependencies are required.
 | `init` | `opmode` | Requests initialization of a registered OpMode. |
 | `start` | `opmode` | Requests START for the same OpMode that acknowledged INIT. |
 | `stop` | None | Requests the SDK's default stop OpMode. |
+| `press` | `buttons`, optional `user` (1 or 2, default 1), `hold_ms` (50–499, default 300) | Holds the named buttons on the virtual gamepad as gamepad1 or gamepad2, then releases them. |
 
 Example requests (replace `ExampleTeleOp` with a name from `snapshot.op_modes`):
 
@@ -39,7 +40,16 @@ Example requests (replace `ExampleTeleOp` with a name from `snapshot.op_modes`):
 {"action":"init","opmode":"ExampleTeleOp"}
 {"action":"start","opmode":"ExampleTeleOp"}
 {"action":"stop"}
+{"action":"press","user":1,"buttons":["a"],"hold_ms":300}
 ```
+
+`press` is for OpModes that wait for a button during INIT (arming a test, choosing a mode). It moves
+buttons only, never sticks or triggers, so automation cannot drive the robot directly. Button names:
+`a b x y dpad_up dpad_down dpad_left dpad_right left_bumper right_bumper back start guide
+left_stick_button right_stick_button`. It uses the virtual gamepad and assigns it to the requested slot;
+it refuses a slot that a USB gamepad holds. Close the on-screen gamepad first: its keyboard state would
+replace the pressed buttons. The press is sent like any gamepad input; there is no acknowledgment, so
+check the OpMode's telemetry in `status`.
 
 Successful responses have `ok: true`, `protocol_version: 1`, and `snapshot`.
 Errors have `ok: false` and an `error` string. For example:

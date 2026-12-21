@@ -1,5 +1,6 @@
 //! Local automation reuses the GUI's Robocol session. The Unix socket is owner-only.
 use crate::debug_log::SessionLog;
+use crate::gamepad::GamepadManager;
 use crate::robocol::{RobocolClient, RobotSnapshot, DEFAULT_OP_MODE_NAME};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +20,12 @@ struct Request {
     action: String,
     host: Option<String>,
     opmode: Option<String>,
+    /// press: 1 (gamepad1, the default) or 2.
+    user: Option<u8>,
+    /// press: button names, e.g. ["a"] or ["start", "a"].
+    buttons: Option<Vec<String>>,
+    /// press: how long the buttons stay down (default 300 ms).
+    hold_ms: Option<u64>,
 }
 
 pub fn socket_path() -> Result<PathBuf, String> {
@@ -30,7 +37,7 @@ pub fn socket_path() -> Result<PathBuf, String> {
     Ok(base.join("automation.sock"))
 }
 
-pub fn start(client: ClientState, log: Arc<SessionLog>) -> Result<(), String> {
+pub fn start(client: ClientState, gamepads: Arc<GamepadManager>, log: Arc<SessionLog>) -> Result<(), String> {
     let path = socket_path()?;
     let parent = path.parent().ok_or("invalid automation path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -55,8 +62,9 @@ pub fn start(client: ClientState, log: Arc<SessionLog>) -> Result<(), String> {
             match stream {
                 Ok(stream) => {
                     let client = Arc::clone(&client);
+                    let gamepads = Arc::clone(&gamepads);
                     let log = Arc::clone(&log);
-                    thread::spawn(move || serve(stream, client, log));
+                    thread::spawn(move || serve(stream, client, gamepads, log));
                 }
                 Err(error) => log.record(
                     "automation_accept_error",
@@ -91,11 +99,12 @@ fn validated_opmode<'a>(request: &'a Request, snapshot: &RobotSnapshot) -> Resul
 fn dispatch(
     request: Request,
     state: &ClientState,
+    gamepads: &Arc<GamepadManager>,
     log: &Arc<SessionLog>,
 ) -> Result<RobotSnapshot, String> {
     if !matches!(
         request.action.as_str(),
-        "status" | "connect" | "init" | "start" | "stop"
+        "status" | "connect" | "init" | "start" | "stop" | "press"
     ) {
         return Err("unknown automation action".into());
     }
@@ -129,6 +138,12 @@ fn dispatch(
                 client.run_op_mode(validated_opmode(&request, &snapshot)?)
             }
             "stop" => client.stop_op_mode(),
+            "press" => {
+                let buttons = request.buttons.as_deref().unwrap_or_default();
+                let hold = Duration::from_millis(request.hold_ms.unwrap_or(300));
+                gamepads.press(request.user.unwrap_or(1), buttons, hold)?;
+                Ok(())
+            }
             _ => return Err("unknown automation action".into()),
         }
         .map_err(|e| e.to_string())?;
@@ -140,7 +155,7 @@ fn dispatch(
         .unwrap_or_default())
 }
 
-fn serve(mut stream: UnixStream, state: ClientState, log: Arc<SessionLog>) {
+fn serve(mut stream: UnixStream, state: ClientState, gamepads: Arc<GamepadManager>, log: Arc<SessionLog>) {
     let response = (|| -> Result<Value, String> {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -158,7 +173,7 @@ fn serve(mut stream: UnixStream, state: ClientState, log: Arc<SessionLog>) {
             return Err("request must be one JSON line under 8192 bytes".into());
         }
         let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        let snapshot = dispatch(request, &state, &log)?;
+        let snapshot = dispatch(request, &state, &gamepads, &log)?;
         Ok(json!({"ok": true, "protocol_version": 1, "snapshot": snapshot}))
     })()
     .unwrap_or_else(|error| json!({"ok": false, "error": error}));
@@ -172,7 +187,9 @@ mod tests {
     fn request(value: Value) -> Value {
         let (mut caller, server) = UnixStream::pair().unwrap();
         let state = Arc::new(Mutex::new(None));
-        let worker = thread::spawn(move || serve(server, state, Arc::new(SessionLog::new())));
+        let log = Arc::new(SessionLog::new());
+        let gamepads = GamepadManager::start(Arc::clone(&log));
+        let worker = thread::spawn(move || serve(server, state, gamepads, log));
         writeln!(caller, "{value}").unwrap();
         let mut line = String::new();
         BufReader::new(caller).read_line(&mut line).unwrap();

@@ -4,7 +4,37 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A gamepad state with the named buttons down (automation's `press`).
+pub fn buttons_state(buttons: &[String]) -> Result<GamepadState, String> {
+    if buttons.is_empty() {
+        return Err("press requires at least one button".to_string());
+    }
+    let mut state = GamepadState::default();
+    for button in buttons {
+        let field = match button.as_str() {
+            "a" => &mut state.a,
+            "b" => &mut state.b,
+            "x" => &mut state.x,
+            "y" => &mut state.y,
+            "dpad_up" => &mut state.dpad_up,
+            "dpad_down" => &mut state.dpad_down,
+            "dpad_left" => &mut state.dpad_left,
+            "dpad_right" => &mut state.dpad_right,
+            "left_bumper" => &mut state.left_bumper,
+            "right_bumper" => &mut state.right_bumper,
+            "back" => &mut state.back,
+            "start" => &mut state.start,
+            "guide" => &mut state.guide,
+            "left_stick_button" => &mut state.left_stick_button,
+            "right_stick_button" => &mut state.right_stick_button,
+            other => return Err(format!("unknown button '{other}'")),
+        };
+        *field = true;
+    }
+    Ok(state)
+}
 
 /// Gamepad wire format, mirroring `Gamepad.toByteArray()` in FTC SDK 12.0
 /// (ROBOCOL_GAMEPAD_VERSION 5, 60-byte payload).
@@ -321,6 +351,35 @@ impl GamepadManager {
             pad.id
         };
         self.update_pad(id, state.sanitized());
+        Ok(())
+    }
+
+    /// Automation: hold `buttons` on the virtual gamepad, as gamepad `user`, for `hold`, then release
+    /// them. Buttons only (no sticks or triggers), so automation can't drive the robot by itself. Refuses
+    /// a slot held by a USB gamepad. The hold stays under VIRTUAL_TIMEOUT_MS, since nothing refreshes it.
+    pub fn press(self: &Arc<Self>, user: u8, buttons: &[String], hold: Duration) -> Result<(), String> {
+        if user != 1 && user != 2 {
+            return Err("user must be 1 or 2".to_string());
+        }
+        if hold.as_millis() < 50 || hold.as_millis() >= VIRTUAL_TIMEOUT_MS as u128 {
+            return Err(format!("hold_ms must be 50 to {}", VIRTUAL_TIMEOUT_MS - 1));
+        }
+        let state = buttons_state(buttons)?;
+        let id = self.open_virtual();
+        {
+            let mut pads = self.pads.lock().expect("pads lock");
+            if pads.iter().any(|pad| pad.id != id && pad.user == Some(user)) {
+                return Err(format!("gamepad{user} is a USB gamepad; unassign it to press buttons from automation"));
+            }
+            self.assign(&mut pads, id, Some(user));
+        }
+        self.update_virtual(state)?;
+        self.log.record("automation_press", json!({ "user": user, "buttons": buttons, "hold_ms": hold.as_millis() as u64 }));
+        let manager = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            let _ = manager.update_virtual(GamepadState::default());
+        });
         Ok(())
     }
 
@@ -799,6 +858,31 @@ mod tests {
         assert_eq!(state.left_stick_y, -1.0);
         assert_eq!(state.right_trigger, 1.0);
         assert_eq!(state.left_stick_x, 0.0);
+    }
+
+    #[test]
+    fn automation_press_buttons_only() {
+        let state = buttons_state(&["a".into(), "dpad_up".into()]).unwrap();
+        assert!(state.a && state.dpad_up && !state.b);
+        assert!(state.at_rest(), "buttons never move the sticks");
+        assert!(buttons_state(&[]).is_err());
+        assert!(buttons_state(&["left_stick_y".into()]).is_err());
+    }
+
+    #[test]
+    fn automation_press_refuses_a_usb_gamepads_slot() {
+        let manager = Arc::new(GamepadManager::new(Arc::new(SessionLog::new())));
+        let usb = manager.add_pad("USB F310", false);
+        assert_eq!(manager.status().pads[0].user, Some(1));
+        let hold = Duration::from_millis(100);
+        assert!(manager.press(1, &["a".into()], hold).is_err());
+        assert_eq!(manager.status().pads.iter().find(|p| p.id == usb).unwrap().user, Some(1));
+        manager.press(2, &["y".into()], hold).unwrap();
+        let virtual_pad = manager.status().pads.into_iter().find(|p| p.is_virtual).unwrap();
+        assert_eq!(virtual_pad.user, Some(2));
+        assert!(virtual_pad.state.y);
+        assert!(manager.press(2, &["a".into()], Duration::from_millis(600)).is_err());
+        assert!(manager.press(3, &["a".into()], hold).is_err());
     }
 
     #[test]
